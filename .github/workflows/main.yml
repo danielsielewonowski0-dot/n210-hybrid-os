@@ -1,0 +1,149 @@
+name: Build N210 Hybrid OS ISO
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-iso:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Prepare workspace and verify files
+        id: prep
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Auto-detect project root (handles accidental upload inside a subfolder)
+          if [[ -f "build.sh" ]]; then
+            PROJ_DIR="."
+          else
+            FOUND="$(find . -maxdepth 3 -path './.git' -prune -o -type f -name 'build.sh' -print | head -n 1 || true)"
+            if [[ -z "${FOUND}" ]]; then
+              echo "::error::Nie znaleziono pliku build.sh! Wgraj pliki Z WNETRZA rozpakowanego ZIP-a (build.sh, config/, tests/)."
+              ls -la
+              exit 1
+            fi
+            PROJ_DIR="$(dirname "${FOUND}")"
+          fi
+
+          echo "Project directory: ${PROJ_DIR}"
+          echo "proj_dir=${PROJ_DIR}" >> "${GITHUB_OUTPUT}"
+
+          if [[ ! -d "${PROJ_DIR}/config/package-lists" ]]; then
+            echo "::error::Brak folderu config/package-lists w ${PROJ_DIR}!"
+            ls -la "${PROJ_DIR}"
+            exit 1
+          fi
+
+          # Strip Windows CRLF ONLY from regular files (-type f avoids directories like config/includes.chroot!)
+          python3 - "${PROJ_DIR}" <<'PY'
+          import pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          exts = {".sh", ".chroot", ".conf", ".css", ".ini", ".rasi", ".xml", ".yml", ".yaml", ".py", ".md", ".txt"}
+          names = {"autostart", "n210-modules", "earlyoom", "jgmenurc", "Dockerfile"}
+          fixed = 0
+          for p in root.rglob("*"):
+              if not p.is_file() or ".git" in p.parts:
+                  continue
+              if p.suffix in exts or p.name in names:
+                  data = p.read_bytes()
+                  if b"\x00" not in data and b"\r\n" in data:
+                      p.write_bytes(data.replace(b"\r\n", b"\n"))
+                      fixed += 1
+          print(f"CRLF check complete (converted {fixed} files to LF).")
+          PY
+
+          # Restore executable bits stripped by GitHub browser upload or Windows ZIP tools
+          chmod 0755 \
+            "${PROJ_DIR}/build.sh" \
+            "${PROJ_DIR}/config/hooks/normal/0100-n210-tune.hook.chroot" \
+            "${PROJ_DIR}/config/includes.chroot/usr/local/sbin/n210-modules" \
+            "${PROJ_DIR}/config/includes.chroot/etc/skel/.config/openbox/autostart"
+
+          # Fast pre-flight syntax & tree checks before spending time downloading packages
+          bash -n "${PROJ_DIR}/build.sh"
+          if [[ -f "${PROJ_DIR}/tests/verify_tree.py" ]]; then
+            PYTHONDONTWRITEBYTECODE=1 python3 "${PROJ_DIR}/tests/verify_tree.py"
+          fi
+
+      - name: Build ISO inside Debian 13 (trixie) container
+        shell: bash
+        env:
+          PROJ_DIR: ${{ steps.prep.outputs.proj_dir }}
+        run: |
+          set -euo pipefail
+          ABS_PROJ="$(cd "${PROJ_DIR}" && pwd)"
+          echo "Building inside: ${ABS_PROJ}"
+
+          docker run --rm --privileged -i \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e LC_ALL=C.UTF-8 \
+            -v "${ABS_PROJ}:/work" \
+            -w /work \
+            debian:trixie \
+            bash -euo pipefail <<'EOS'
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            live-build debootstrap debian-archive-keyring ca-certificates gnupg \
+            sed findutils coreutils patch cpio bzip2 gzip xz-utils zstd file rsync wget \
+            apt-utils syslinux-common isolinux grub-common grub-efi-amd64-bin grub-pc-bin \
+            mtools dosfstools xorriso squashfs-tools isomd5sum
+
+          # Re-ensure permissions in case container FS mapping changed them
+          chmod 0755 build.sh \
+            config/hooks/normal/0100-n210-tune.hook.chroot \
+            config/includes.chroot/usr/local/sbin/n210-modules \
+            config/includes.chroot/etc/skel/.config/openbox/autostart
+
+          trap 'chmod 0644 build.log 2>/dev/null || true' EXIT
+          ./build.sh
+          chmod 0644 n210-hybrid-os-13-amd64.hybrid.iso n210-hybrid-os-13-amd64.hybrid.iso.sha256
+          EOS
+
+      - name: Upload build.log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-failed
+          path: |
+            build.log
+            **/build.log
+          if-no-files-found: ignore
+
+      - name: Publish ISO to GitHub Release (up to 2 GiB free)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PROJ_DIR: ${{ steps.prep.outputs.proj_dir }}
+        run: |
+          set -euo pipefail
+          ISO="${PROJ_DIR}/n210-hybrid-os-13-amd64.hybrid.iso"
+          SHA="${ISO}.sha256"
+
+          if [[ ! -f "${ISO}" ]]; then
+            echo "::error::Nie znaleziono pliku ${ISO} po zakonczeniu builda!"
+            ls -lh "${PROJ_DIR}"
+            exit 1
+          fi
+
+          SIZE="$(du -h "${ISO}" | cut -f1)"
+          TAG="build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          echo "Publishing ${ISO} (${SIZE}) as release ${TAG}..."
+
+          gh release create "${TAG}" \
+            "${ISO}" \
+            "${SHA}" \
+            --title "N210 Hybrid OS (build #${GITHUB_RUN_NUMBER})" \
+            --notes "Gotowy obraz ISO dla Samsung NP-N210 PLUS (${SIZE}). Pobierz plik .iso ponizej i wgraj go programem Rufus (MBR, BIOS/UEFI-CSM)."
